@@ -89,4 +89,4 @@ python desktop_app.py
 
 ## 许可
 
-本项目采用 MIT 许可证（占位，请按实际需求替换并添加 LICENSE 文件）。
+本项目采用 [MIT 许可证](LICENSE)。
