@@ -1,0 +1,5 @@
+streamlit>=1.28
+mdanalysis>=2.5
+plotly>=5.15
+numpy>=1.24
+kaleido>=0.2
