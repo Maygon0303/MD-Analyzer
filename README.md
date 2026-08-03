@@ -1,4 +1,11 @@
-﻿# MD-Analyzer
+# MD-Analyzer
+
+<div align="center">
+
+**🌏 [English](README.en.md) | 简体中文**
+
+</div>
+
 
 分子动力学（MD）轨迹后处理分析工具箱，基于 [MDAnalysis](https://www.mdanalysis.org/) 对 LAMMPS 模拟轨迹进行多种分析，提供 **Streamlit 网页版** 与 **Tkinter 桌面版** 双版本。
 
