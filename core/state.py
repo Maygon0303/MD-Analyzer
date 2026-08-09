@@ -70,7 +70,7 @@ class AppState:
         **_region_defaults(),
     })
     vdos: dict = field(default_factory=lambda: {
-        "groups": {},
+        "vacf_files": {},
         "window": "hamming",
         "max_freq": 50.0,
         "smooth_method": "savgol",

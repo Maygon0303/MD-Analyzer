@@ -1,6 +1,9 @@
-"""VDOS engine: VACF from MDAnalysis trajectory → FFT → VDOS."""
+"""VDOS engine: VACF from MDAnalysis trajectory → FFT → VDOS.
+
+Also provides _load_velocity_trajectory() shared by VDOS and PPR.
+"""
 from __future__ import annotations
-import numpy as np
+import os, sys, numpy as np
 
 _HAS_SCIPY = False
 try:
@@ -67,82 +70,71 @@ def _get_velocities(u, groups, region_params, progress_cb=None):
 
 
 def compute_vdos(state, progress_cb=None):
-    """Compute VDOS for all groups from loaded trajectory."""
-    u = state.universe
-    if u is None:
-        return {"_error": {"error": "No trajectory loaded", "label": "error"}}
-    groups = state.vdos.get("groups", {})
-    if not groups:
-        return {"_error": {"error": "No groups defined", "label": "error"}}
+    """Compute VDOS from VACF files via subprocess (isolates MKL/numpy)."""
+    vacf_files = state.vdos.get("vacf_files", {})
+    if not vacf_files:
+        return {"_error": {"error": "No VACF files added", "label": "error"}}
 
+    dt = state.vdos.get("_timestep", 0.001)
     window = state.vdos.get("window", "hamming")
     max_freq = state.vdos.get("max_freq", 50.0)
     smooth_method = state.vdos.get("smooth_method", "savgol")
     smooth_w = state.vdos.get("smooth_window", 1.0)
-    region = _read_region(state.vdos)
 
-    # Get timestep from trajectory
-    dt = u.trajectory.dt  # ps
-    if dt <= 0:
-        dt = 0.001  # fallback
-    nyquist = 1.0 / (2.0 * dt)
-    eff_freq = min(max_freq, nyquist * 0.99)
+    if progress_cb:
+        progress_cb(0, 1, "VDOS: subprocess")
 
-    vel_data, n_frames = _get_velocities(u, groups, region, progress_cb)
+    import subprocess, tempfile, json, shutil
+    tmpdir = tempfile.mkdtemp(prefix="md_vdos_")
+    try:
+        params = {
+            "vacf_files": vacf_files, "dt": float(dt),
+            "window": str(window), "max_freq": float(max_freq),
+            "smooth_method": str(smooth_method), "smooth_window": float(smooth_w),
+        }
+        with open(os.path.join(tmpdir, "params.json"), "w") as f:
+            json.dump(params, f)
 
-    results = {}
-    for gname, gd in vel_data.items():
-        if progress_cb:
-            progress_cb(0, 1, f"VDOS: {gname}")
-        v = gd["v"]  # (n_frames, n_atoms, 3)
-        masses = gd["m"]
-        if v.shape[1] == 0: continue
+        worker = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "_vdos_worker.py")
+        env = os.environ.copy()
+        for k in ("MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+                  "OMP_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+            env.setdefault(k, "1")
 
-        # Center-of-mass velocity subtraction
-        total_mass = np.sum(masses)
-        if total_mass > 0:
-            v_com = np.sum(v * masses[np.newaxis, :, np.newaxis], axis=1) / total_mass
-            v = v - v_com[:, np.newaxis, :]
+        proc = subprocess.run(
+            [sys.executable, worker, tmpdir],
+            capture_output=True, text=True, timeout=300, env=env,
+        )
+        if proc.returncode != 0:
+            # Try to read worker log for diagnostics
+            worker_log = ""
+            log_path = os.path.join(tmpdir, "worker.log")
+            if os.path.exists(log_path):
+                with open(log_path, "r") as f:
+                    worker_log = f.read()[-500:]
+            err = (proc.stderr.strip() or proc.stdout.strip() or worker_log or "Unknown error").split("\n")[-1]
+            raise RuntimeError(f"VDOS subprocess failed (code {proc.returncode}): {err}")
 
-        # VACF: <v(0)·v(τ)>
-        n = n_frames
-        vacf = np.zeros(n)
-        # Direct computation (simpler, avoids padding issues)
-        for lag in range(min(n, n // 2 + 1)):
-            if lag == 0:
-                corr = np.sum(v[0] * v[0] * masses[:, np.newaxis])
-            else:
-                corr = 0.0
-                for d in range(3):
-                    c = np.sum(np.mean(v[:n - lag, :, d] * v[lag:, :, d], axis=1))
-                    corr += c
-                corr /= 3.0
-            vacf[lag] = corr
-        # Normalize
-        if abs(vacf[0]) > 1e-12:
-            vacf /= vacf[0]
+        with open(os.path.join(tmpdir, "results.json"), "r") as f:
+            rmeta = json.load(f)
 
-        # Window + FFT
-        if window == 'hamming':
-            w = np.hamming(n)
-        elif window == 'hanning':
-            w = np.hanning(n)
-        elif window == 'blackman':
-            w = np.blackman(n)
-        else:
-            w = np.ones(n)
-        fft = np.fft.rfft(vacf * w)
-        vdos_raw = np.abs(fft) * dt
-        freq = np.fft.rfftfreq(n, d=dt)
-        mask = (freq > 0) & (freq <= eff_freq)
-        f, r = freq[mask], vdos_raw[mask]
-        s = _smooth(f, r, smooth_method, smooth_w)
-
-        results[gname] = {"freq": f, "vdos_raw": r, "vdos_smooth": s,
-                           "n_atoms": v.shape[1], "label": gname, "error": None}
-
-    results["_info"] = f"Nyquist={nyquist:.1f} THz, frames={n_frames}"
-    return results
+        results = {}
+        for label in vacf_files:
+            freq = np.load(os.path.join(tmpdir, f"freq_{label}.npy"))
+            raw = np.load(os.path.join(tmpdir, f"vdos_raw_{label}.npy"))
+            smooth = np.load(os.path.join(tmpdir, f"vdos_smooth_{label}.npy"))
+            results[label] = {
+                "freq": freq, "vdos_raw": raw, "vdos_smooth": smooth,
+                "n_atoms": 0, "label": label, "error": None,
+            }
+        results["_info"] = rmeta.get("_info", "")
+        return results
+    finally:
+        try:
+            shutil.rmtree(tmpdir)
+        except Exception:
+            pass
 
 
 def _read_region(ns):
@@ -325,3 +317,209 @@ def _compute_sigma_from_traj(filename, left_types, right_types, window=5.0):
     if not all_F2:
         return None
     return float(np.sqrt(np.mean(all_F2)))
+
+
+# ═══════════════════════════════════════════════════════════════
+#  Velocity trajectory loader (shared by VDOS and PPR)
+# ═══════════════════════════════════════════════════════════════
+
+class _VelTrajectory:
+    """Lightweight trajectory proxy for custom-parsed velocity dumps."""
+    def __init__(self, n_frames, dt):
+        self.n_frames = n_frames
+        self.dt = dt
+        self.frame = 0
+
+    def __len__(self):
+        return self.n_frames
+
+    def __getitem__(self, frame):
+        self.frame = frame
+        return self
+
+
+class _VelAtom:
+    """Single atom proxy with .index and .type."""
+    __slots__ = ('index', 'type')
+    def __init__(self, idx, atype):
+        self.index = idx; self.type = atype
+
+
+class _VelAtomGroup:
+    """Result of select_atoms: has .indices list."""
+    def __init__(self, indices):
+        self.indices = np.array(indices, dtype=int)
+
+
+class _VelAtoms:
+    """Lightweight atoms proxy backed by full (n_frames, n_atoms, 3) array."""
+    def __init__(self, types, velocities, trajectory):
+        self.types = np.array(types)
+        self._vel = velocities  # (n_frames, n_atoms, 3)
+        self._traj = trajectory
+        self._atoms = [_VelAtom(i, t) for i, t in enumerate(types)]
+        self.n_atoms = len(self._atoms)
+
+    @property
+    def velocities(self):
+        """Return velocities for the current trajectory frame."""
+        frm = self._traj.frame
+        return self._vel[frm]
+
+    def select_atoms(self, sel_str):
+        """Support 'type N' selection string."""
+        indices = []
+        # Parse "type N"
+        parts = sel_str.strip().split()
+        if len(parts) == 2 and parts[0] == 'type':
+            tid = int(parts[1])
+            for a in self._atoms:
+                if a.type == tid:
+                    indices.append(a.index)
+        return _VelAtomGroup(indices)
+
+    def __getitem__(self, idx):
+        return self._atoms[idx]
+
+    def __len__(self):
+        return self.n_atoms
+
+
+class _VelUniverse:
+    """Mimics MDAnalysis.Universe interface for velocity-only dumps.
+
+    Supports frame iteration: u.trajectory[frm] → u.atoms.velocities.
+    """
+    def __init__(self, per_atom_types, atom_types, n_frames, dt, velocities):
+        self.trajectory = _VelTrajectory(n_frames, dt)
+        self.atoms = _VelAtoms(
+            per_atom_types, velocities, self.trajectory,
+        )
+
+    def select_atoms(self, sel_str):
+        return self.atoms.select_atoms(sel_str)
+
+
+def _parse_velocity_dump(filename):
+    """Parse a LAMMPS dump with only id type vx vy vz (no positions).
+
+    Returns (_VelUniverse, atom_types, n_frames, error).
+    """
+    with open(filename, 'r', encoding='utf-8', errors='replace') as f:
+        lines = f.readlines()
+
+    frames = []
+    i = 0
+    while i < len(lines):
+        line = lines[i].strip()
+        if line.startswith('ITEM: TIMESTEP'):
+            i += 1
+            if i >= len(lines): break
+            i += 1  # skip timestep value
+            if i >= len(lines): break
+            # ITEM: NUMBER OF ATOMS
+            i += 1
+            if i >= len(lines): break
+            natoms = int(lines[i].strip())
+            i += 1
+            # ITEM: BOX BOUNDS header + 3 values
+            for _ in range(4):
+                i += 1
+                if i >= len(lines): break
+            if i >= len(lines): break
+            # ITEM: ATOMS header
+            header = lines[i].strip()
+            i += 1
+            if i >= len(lines): break
+
+            headers = header.split()[2:]  # skip "ITEM: ATOMS"
+            try:
+                idx_id = headers.index('id')
+                idx_type = headers.index('type')
+                idx_vx = headers.index('vx')
+                idx_vy = headers.index('vy')
+                idx_vz = headers.index('vz')
+            except ValueError:
+                break  # missing required columns
+
+            # Default positions to zeros if x/y/z not present
+            has_pos = 'x' in headers and 'y' in headers and 'z' in headers
+
+            atoms = []
+            for _ in range(natoms):
+                if i >= len(lines):
+                    break
+                al = lines[i].strip()
+                i += 1
+                if not al or al.startswith('ITEM:'):
+                    break
+                parts = al.split()
+                if len(parts) < max(idx_vx, idx_vy, idx_vz) + 1:
+                    continue
+                tid = int(parts[idx_type])
+                vx = float(parts[idx_vx])
+                vy = float(parts[idx_vy])
+                vz = float(parts[idx_vz])
+                atoms.append((tid, vx, vy, vz))
+            if len(atoms) == natoms:
+                frames.append(atoms)
+        else:
+            i += 1
+
+    if not frames:
+        return None, [], 0, "No frames found in velocity dump"
+
+    n_frames = len(frames)
+    n_atoms = len(frames[0])
+    # Extract types from first frame
+    types_list = [a[0] for a in frames[0]]
+    unique_types = sorted(set(types_list))
+    atom_types = [(t, types_list.count(t)) for t in unique_types]
+
+    # Build velocity array: (n_frames, n_atoms, 3)
+    vel_arr = np.zeros((n_frames, n_atoms, 3), dtype=np.float64)
+    for fi, fatoms in enumerate(frames):
+        for ai, (tid, vx, vy, vz) in enumerate(fatoms):
+            vel_arr[fi, ai, 0] = vx
+            vel_arr[fi, ai, 1] = vy
+            vel_arr[fi, ai, 2] = vz
+
+    # Build per-atom type array (from first frame)
+    per_atom_types = np.array([a[0] for a in frames[0]], dtype=int)
+    u = _VelUniverse(per_atom_types, atom_types, n_frames, dt=0.001, velocities=vel_arr)
+    return u, atom_types, n_frames, None
+
+
+def load_velocity_trajectory(data_path, traj_path, timestep=0.001):
+    """Load a LAMMPS dump with velocity columns for VDOS/PPR.
+
+    Tries MDAnalysis first (requires x,y,z columns). Falls back to
+    custom parser for dumps with only id, type, vx, vy, vz.
+
+    Returns (universe, atom_types, n_frames, error).
+    """
+    # Attempt 1: MDAnalysis
+    try:
+        import MDAnalysis as mda
+        u = mda.Universe(data_path, traj_path, format="LAMMPSDUMP")
+        types = sorted(set(u.atoms.types), key=int)
+        atom_types = [(int(t), len(u.select_atoms(f"type {t}"))) for t in types]
+        n_frames = len(u.trajectory)
+        if n_frames > 0:
+            # Check if velocities are available
+            u.trajectory[0]
+            try:
+                _ = u.atoms.velocities
+                return u, atom_types, n_frames, None
+            except Exception:
+                pass  # MDAnalysis loaded but no velocities; fall back to custom parser
+    except Exception:
+        pass
+
+    # Attempt 2: custom parser (handles id type vx vy vz without positions)
+    u, atom_types, n_frames, err = _parse_velocity_dump(traj_path)
+    if err:
+        return None, [], 0, err
+    # Override timestep
+    u.trajectory.dt = timestep
+    return u, atom_types, n_frames, None

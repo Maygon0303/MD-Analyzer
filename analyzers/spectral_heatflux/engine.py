@@ -1,6 +1,6 @@
 """Spectral Heat Flux engine: streaming force trajectory + multi-channel FFT."""
 from __future__ import annotations
-import os, time, numpy as np
+import os, sys, time, numpy as np
 
 _HAS_SCIPY = False
 try:
@@ -24,7 +24,8 @@ def _read_force_frames(filename, progress_cb=None, start_offset=0, total_estimat
                 f.readline()  # ITEM: NUMBER OF ATOMS
                 natoms_line = f.readline().strip()
                 natoms = int(natoms_line) if natoms_line else 0
-                for _ in range(3): f.readline()  # box bounds
+                f.readline()  # ITEM: BOX BOUNDS header
+                for _ in range(3): f.readline()  # box bounds values (xlo/xhi, ylo/yhi, zlo/zhi)
                 f.readline()  # ITEM: ATOMS header
                 ids, types, vel, frc = [], [], [], []
                 truncated = False
@@ -32,10 +33,11 @@ def _read_force_frames(filename, progress_cb=None, start_offset=0, total_estimat
                     al = f.readline()
                     if not al: truncated = True; break
                     p = al.split()
-                    if len(p) < 9: truncated = True; break
+                    # Dump format: id type x y z vx vy vz fx fy fz (11 columns)
+                    if len(p) < 11: truncated = True; break
                     ids.append(int(p[0])); types.append(int(p[1]))
-                    vel.append([float(p[4]), float(p[5]), float(p[6])])
-                    frc.append([float(p[7]), float(p[8]), float(p[9])])
+                    vel.append([float(p[5]), float(p[6]), float(p[7])])
+                    frc.append([float(p[8]), float(p[9]), float(p[10])])
                 if truncated: break
                 yield (np.array(ids), np.array(types),
                        np.array(vel, dtype=np.float64), np.array(frc, dtype=np.float64))
@@ -45,14 +47,16 @@ def _read_force_frames(filename, progress_cb=None, start_offset=0, total_estimat
                                 os.path.basename(filename))
 
 
-def count_force_frames(files):
+def count_force_frames(files, progress_cb=None):
     total = 0
-    for fn in files:
+    for i, fn in enumerate(files):
         n = 0
         with open(fn, 'r') as f:
             for line in f:
                 if line.startswith('ITEM: TIMESTEP'): n += 1
         total += n
+        if progress_cb:
+            progress_cb(i + 1, len(files), f"scan:{os.path.basename(fn)}")
     return total
 
 
@@ -238,7 +242,7 @@ def compute(state: object, progress_cb=None):
 
     if progress_cb:
         progress_cb(0, len(files), "Counting frames...")
-    total = count_force_frames(files)
+    total = count_force_frames(files, progress_cb=progress_cb)
 
     if progress_cb:
         progress_cb(0, total, "Reading trajectories...")
@@ -254,28 +258,104 @@ def compute(state: object, progress_cb=None):
     # Actually, let me implement type-based correctly
     # Since force dump has type column, we can select by type
     Ft_L, vt_L, ch_data, frame_count = _collect_by_type(
-        files, channels, progress_cb)
+        files, channels, progress_cb, total_frames=total)
 
-    results = {}
-    for i, (ch_name, ch_def) in enumerate(channels.items()):
-        if progress_cb:
-            progress_cb(i + 1, len(channels), f"FFT: {ch_name}")
-        ch = ch_data[ch_name]
-        freq, rms, smooth, mean, nseg, conv = compute_spectrum(
-            Ft_L, ch['Ft_R'], vt_L, ch['vt_R'], frame_count,
-            dt_frame, area, n_seg, overlap, min_seg, min_f, max_f,
-            win, sm, sw, 1.5,
-            lambda a, b, s: progress_cb(a, b, s) if progress_cb else None)
-
-        results[ch_name] = {
-            "freq": freq, "q_rms": rms, "q_smooth": smooth, "q_mean": mean,
-            "n_segments": nseg, "convergence": conv, "total_frames": frame_count,
-            "label": ch_name, "error": None,
-        }
+    # ── Run FFT in subprocess (via subprocess.Popen for thread safety) ──
+    results = _run_fft_via_subprocess(
+        Ft_L, vt_L, ch_data, list(channels.keys()),
+        frame_count, dt_frame, area,
+        n_seg, overlap, min_seg, min_f, max_f,
+        win, sm, sw, progress_cb)
 
     results["_area"] = area
     results["_frames"] = frame_count
     return results
+
+
+def _run_fft_via_subprocess(Ft_L, vt_L, ch_data, ch_names,
+                            frame_count, dt_frame, area,
+                            n_seg, overlap, min_seg, min_f, max_f,
+                            win, sm, sw, progress_cb=None):
+    """Persist arrays to temp dir, run _fft_worker.py in subprocess, load results."""
+    import subprocess, tempfile, json, shutil
+
+    tmpdir = tempfile.mkdtemp(prefix="md_shf_")
+    try:
+        # Save input arrays
+        np.save(os.path.join(tmpdir, "Ft_L.npy"), Ft_L)
+        np.save(os.path.join(tmpdir, "vt_L.npy"), vt_L)
+        for name in ch_names:
+            np.save(os.path.join(tmpdir, f"Ft_R_{name}.npy"), ch_data[name]["Ft_R"])
+            np.save(os.path.join(tmpdir, f"vt_R_{name}.npy"), ch_data[name]["vt_R"])
+
+        # Save params
+        params = {
+            "channels": ch_names,
+            "frame_count": int(frame_count), "dt_frame": float(dt_frame),
+            "area": float(area),
+            "n_seg": int(n_seg), "overlap": float(overlap),
+            "min_seg": int(min_seg), "min_f": float(min_f), "max_f": float(max_f),
+            "win": str(win), "sm": str(sm), "sw": float(sw),
+        }
+        with open(os.path.join(tmpdir, "params.json"), "w") as f:
+            json.dump(params, f)
+
+        # Run worker subprocess (output → files, avoids pipe deadlock in threads)
+        worker = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "_fft_worker.py")
+        if progress_cb:
+            progress_cb(0, len(ch_names), "FFT: subprocess")
+
+        env = os.environ.copy()
+        env.setdefault("MKL_NUM_THREADS", "1")
+        env.setdefault("OPENBLAS_NUM_THREADS", "1")
+        env.setdefault("OMP_NUM_THREADS", "1")
+        stdout_f = open(os.path.join(tmpdir, "stdout.log"), "w")
+        stderr_f = open(os.path.join(tmpdir, "stderr.log"), "w")
+        proc = subprocess.Popen(
+            [sys.executable, worker, tmpdir],
+            stdout=stdout_f, stderr=stderr_f, env=env,
+            stdin=subprocess.DEVNULL,
+        )
+        try:
+            proc.wait(timeout=600)
+        finally:
+            stdout_f.close(); stderr_f.close()
+        if proc.returncode != 0:
+            # Read output files for diagnostics
+            err = "Unknown error"
+            for logname in ("worker.log", "stderr.log", "stdout.log"):
+                lp = os.path.join(tmpdir, logname)
+                if os.path.exists(lp):
+                    with open(lp, "r") as f:
+                        content = f.read().strip()
+                    if content:
+                        err = content.split("\n")[-1]
+                        break
+            raise RuntimeError(f"FFT subprocess failed (code {proc.returncode}): {err}")
+
+        # Load results
+        with open(os.path.join(tmpdir, "results.json"), "r") as f:
+            rmeta = json.load(f)
+
+        results = {}
+        for name in ch_names:
+            freq = np.load(os.path.join(tmpdir, f"freq_{name}.npy"))
+            rms = np.load(os.path.join(tmpdir, f"rms_{name}.npy"))
+            smooth = np.load(os.path.join(tmpdir, f"smooth_{name}.npy"))
+            mean = np.load(os.path.join(tmpdir, f"mean_{name}.npy"))
+            results[name] = {
+                "freq": freq, "q_rms": rms, "q_smooth": smooth, "q_mean": mean,
+                "n_segments": rmeta[name]["n_seg"],
+                "convergence": rmeta[name]["conv"],
+                "total_frames": frame_count, "label": name, "error": None,
+            }
+        return results
+    finally:
+        try:
+            shutil.rmtree(tmpdir)
+        except Exception:
+            pass
 
 
 def _get_area(filename):
@@ -293,7 +373,7 @@ def _get_area(filename):
     return None
 
 
-def _collect_by_type(files, channels, progress_cb=None):
+def _collect_by_type(files, channels, progress_cb=None, total_frames=None):
     """Collect time series selecting L/R atoms by type."""
     L_types = set()
     for ch in channels.values():
@@ -302,7 +382,7 @@ def _collect_by_type(files, channels, progress_cb=None):
 
     ch_data = {name: {'vt_R': [], 'Ft_R': []} for name in channels}
     Ft_L, vt_L = [], []
-    total = count_force_frames(files)
+    total = total_frames if total_frames is not None else count_force_frames(files, progress_cb=progress_cb)
     offset = 0
 
     for fn in files:

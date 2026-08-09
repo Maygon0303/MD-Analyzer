@@ -3,6 +3,14 @@ from __future__ import annotations
 import sys, os, threading, io, tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
+# ── Force single-threaded BLAS/MKL — MUST be set BEFORE numpy import ──
+# On Windows, MKL's internal threading conflicts with Python threads
+# (e.g. ComputeThread), causing hard crashes (access violation) during
+# FFT / linear algebra in background threads.
+for _key in ("MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+             "OMP_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_key, "1")
+
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
 
@@ -199,6 +207,7 @@ class App:
         self._build_vdos_tab()
         self._build_ppr_tab()
         self._build_summary_tab()
+        self._build_log_tab()
 
         # Status bar
         self._status_var = tk.StringVar(value="就绪 — 请加载数据文件和轨迹文件")
@@ -786,46 +795,55 @@ class App:
         s_outer, s = self._make_scrollable(outer, width=280)
         s_outer.pack(side=tk.LEFT, fill=tk.Y, padx=(2, 0), pady=2)
 
-        # Groups
-        gg = ttk.LabelFrame(s, text="原子分组", padding=4)
-        gg.pack(fill=tk.X, padx=2, pady=2)
-        self._vd_gname = tk.StringVar()
-        r1 = ttk.Frame(gg); r1.pack(fill=tk.X)
-        ttk.Label(r1, text="名称:").pack(side=tk.LEFT)
-        ttk.Entry(r1, textvariable=self._vd_gname, width=12).pack(side=tk.LEFT, padx=2)
-        ttk.Button(r1, text="+", width=3, command=self._add_vd_group).pack(side=tk.RIGHT)
-        self._vd_type_vars = {}
-        self._vd_type_frame = ttk.Frame(gg)
-        self._vd_type_frame.pack(fill=tk.X, pady=1)
-        ttk.Label(self._vd_type_frame, text="加载后可选", foreground="gray").pack(pady=2)
-        self._vd_glist = tk.Listbox(gg, height=3)
-        self._vd_glist.pack(fill=tk.X, pady=1)
-        ttk.Button(gg, text="✕ 删除", command=self._remove_vd_group).pack(anchor="e")
-
+        # ── VDOS 计算 ──
+        gv = ttk.LabelFrame(s, text="VDOS 计算", padding=4)
+        gv.pack(fill=tk.X, padx=2, pady=2)
+        # Add VACF file
+        self._vd_vacf_label = tk.StringVar()
+        r1 = ttk.Frame(gv); r1.pack(fill=tk.X, pady=1)
+        ttk.Label(r1, text="标签(选填):").pack(side=tk.LEFT)
+        ttk.Entry(r1, textvariable=self._vd_vacf_label, width=14).pack(side=tk.LEFT, padx=2, fill=tk.X, expand=True)
+        self._vd_vacf_path = tk.StringVar()
+        r2 = ttk.Frame(gv); r2.pack(fill=tk.X, pady=1)
+        ttk.Label(r2, text="VACF 文件:").pack(side=tk.LEFT)
+        ttk.Entry(r2, textvariable=self._vd_vacf_path).pack(side=tk.LEFT, padx=2, fill=tk.X, expand=True)
+        ttk.Button(r2, text="...", width=3, command=self._browse_vd_vacf).pack(side=tk.RIGHT)
+        ttk.Button(gv, text="+ 添加", command=self._add_vd_vacf).pack(fill=tk.X, pady=1)
+        self._vd_vacf_list = tk.Listbox(gv, height=3)
+        self._vd_vacf_list.pack(fill=tk.X, pady=1)
+        ttk.Button(gv, text="✕ 删除", command=self._remove_vd_vacf).pack(anchor="e")
+        # Timestep
+        tr = ttk.Frame(gv); tr.pack(fill=tk.X, pady=2)
+        ttk.Label(tr, text="Timestep (ps):").pack(side=tk.LEFT)
+        self._vd_timestep = tk.DoubleVar(value=0.001)
+        ttk.Spinbox(tr, from_=0.0001, to=10.0, increment=0.0001, textvariable=self._vd_timestep, width=8).pack(side=tk.RIGHT)
         # Params
-        gp = ttk.LabelFrame(s, text="参数", padding=4)
-        gp.pack(fill=tk.X, padx=2, pady=2)
         self._vd_win = tk.StringVar(value="hamming")
         self._vd_mf = tk.DoubleVar(value=50.0)
         self._vd_sm = tk.StringVar(value="savgol")
         self._vd_sw = tk.DoubleVar(value=1.0)
         for lbl, var, vals in [("Window", self._vd_win, ["hamming","hanning","blackman","none"]),
                                 ("Smoothing", self._vd_sm, ["savgol","gaussian","none"])]:
-            row = ttk.Frame(gp); row.pack(fill=tk.X, pady=1)
+            row = ttk.Frame(gv); row.pack(fill=tk.X, pady=1)
             ttk.Label(row, text=f"{lbl}:").pack(side=tk.LEFT)
             ttk.Combobox(row, textvariable=var, state="readonly", width=10, values=vals).pack(side=tk.RIGHT)
         for lbl, var, lo, hi, inc in [("Max freq (THz)", self._vd_mf, 1.0, 200.0, 1.0),
                                        ("Smooth window (THz)", self._vd_sw, 0.1, 10.0, 0.1)]:
-            row = ttk.Frame(gp); row.pack(fill=tk.X, pady=1)
+            row = ttk.Frame(gv); row.pack(fill=tk.X, pady=1)
             ttk.Label(row, text=f"{lbl}:").pack(side=tk.LEFT)
             ttk.Spinbox(row, from_=lo, to=hi, increment=inc, textvariable=var, width=8).pack(side=tk.RIGHT)
+        # Task + Export
+        tn = ttk.Frame(gv); tn.pack(fill=tk.X, pady=(4,0))
+        ttk.Label(tn, text="任务名:").pack(side=tk.LEFT)
+        self._vd_task_name = tk.StringVar()
+        ttk.Entry(tn, textvariable=self._vd_task_name, width=10).pack(side=tk.LEFT, padx=2, fill=tk.X, expand=True)
+        ttk.Button(tn, text="+ 添加", command=self._add_vd_task).pack(side=tk.RIGHT)
+        ex = ttk.Frame(gv); ex.pack(fill=tk.X, pady=2)
+        ttk.Button(ex, text="图片", command=lambda: self._export_plot("vdos")).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=1)
+        ttk.Button(ex, text="数据", command=self._export_vd_data).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=1)
 
-        # Region
-        self._vd_region_vars = {}
-        self._build_region_ui(s, self._vd_region_vars, "vd")
-
-        # K-L Divergence
-        gkl = ttk.LabelFrame(s, text="K-L 散度", padding=4)
+        # ── K-L 散度 ──
+        gkl = ttk.LabelFrame(s, text="K-L 散度计算", padding=4)
         gkl.pack(fill=tk.X, padx=2, pady=(4,2))
         gn = tk.StringVar()
         gn.set("") # placeholder
@@ -846,10 +864,14 @@ class App:
         ttk.Label(r2, text="Max freq:").pack(side=tk.LEFT)
         self._vd_kl_ma = tk.DoubleVar(value=30.0)
         ttk.Spinbox(r2, from_=0, to=100, increment=1, textvariable=self._vd_kl_ma, width=6).pack(side=tk.RIGHT)
-        ttk.Button(gkl, text="计算 K-L", command=self._run_kl).pack(fill=tk.X, pady=2)
+        kl_btn_frame = ttk.Frame(gkl); kl_btn_frame.pack(fill=tk.X, pady=2)
+        ttk.Button(kl_btn_frame, text="计算 K-L", command=self._run_kl).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=1)
+        ttk.Button(kl_btn_frame, text="+ 任务", command=self._add_kl_task).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=1)
+        self._vd_kl_status = ttk.Label(gkl, text="需先计算 VDOS", foreground="gray")
+        self._vd_kl_status.pack(anchor="w")
 
         # IAR
-        giar = ttk.LabelFrame(s, text="IAR (KL>1)", padding=4)
+        giar = ttk.LabelFrame(s, text="IAR 计算", padding=4)
         giar.pack(fill=tk.X, padx=2, pady=2)
         self._vd_iar_status = ttk.Label(giar, text="需先计算 K-L 散度", foreground="gray")
         self._vd_iar_status.pack(anchor="w")
@@ -862,23 +884,16 @@ class App:
         ttk.Label(r3, text="Window (A):").pack(side=tk.LEFT)
         self._vd_iar_w = tk.DoubleVar(value=5.0)
         ttk.Spinbox(r3, from_=0.5, to=50, increment=0.5, textvariable=self._vd_iar_w, width=6).pack(side=tk.RIGHT)
-        ttk.Button(giar, text="计算 IAR", command=self._run_iar).pack(fill=tk.X, pady=2)
-
-        # Task + Export
-        gt = ttk.LabelFrame(s, text="新建任务", padding=4)
-        gt.pack(fill=tk.X, padx=2, pady=(6,2))
-        tn = ttk.Frame(gt); tn.pack(fill=tk.X)
-        ttk.Label(tn, text="任务名:").pack(side=tk.LEFT)
-        self._vd_task_name = tk.StringVar()
-        ttk.Entry(tn, textvariable=self._vd_task_name).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=2)
-        ttk.Button(tn, text="+ 添加", command=self._add_vd_task).pack(side=tk.RIGHT)
-        ge = ttk.LabelFrame(s, text="导出", padding=4)
-        ge.pack(fill=tk.X, padx=2, pady=2)
-        ex = ttk.Frame(ge); ex.pack(fill=tk.X)
-        ttk.Button(ex, text="图片", command=lambda: self._export_plot("vdos")).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=1)
-        ttk.Button(ex, text="数据", command=self._export_vd_data).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=1)
+        ttk.Button(giar, text="+ 任务", command=self._add_iar_task).pack(fill=tk.X, pady=2)
 
         right = ttk.Frame(outer); right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        # Chart mode toolbar
+        vd_toolbar = ttk.Frame(right); vd_toolbar.pack(fill=tk.X, padx=4, pady=(2,0))
+        ttk.Label(vd_toolbar, text="显示:").pack(side=tk.LEFT)
+        self._vd_chart_mode = tk.StringVar(value="叠加")
+        ttk.Combobox(vd_toolbar, textvariable=self._vd_chart_mode, state="readonly",
+                     values=["叠加", "独立"], width=6).pack(side=tk.LEFT, padx=4)
+        self._vd_chart_mode.trace_add("write", lambda *a: self._render_vd())
         nb_vd = ttk.Notebook(right); nb_vd.pack(fill=tk.BOTH, expand=True)
         vd_tab1 = ttk.Frame(nb_vd); nb_vd.add(vd_tab1, text="VDOS")
         self._vd_plot = ttk.Label(vd_tab1)
@@ -895,6 +910,22 @@ class App:
         self._notebook.add(outer, text="PPR")
         s_outer, s = self._make_scrollable(outer, width=280)
         s_outer.pack(side=tk.LEFT, fill=tk.Y, padx=(2, 0), pady=2)
+
+        # ── 轨迹文件 ──
+        pt = ttk.LabelFrame(s, text="轨迹文件", padding=4)
+        pt.pack(fill=tk.X, padx=2, pady=2)
+        ttk.Label(pt, text="含速度的轨迹:").pack(anchor="w")
+        tf2 = ttk.Frame(pt); tf2.pack(fill=tk.X)
+        self._pr_traj_path = tk.StringVar()
+        ttk.Entry(tf2, textvariable=self._pr_traj_path).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ttk.Button(tf2, text="...", width=3, command=self._browse_pr_traj).pack(side=tk.RIGHT)
+        tr = ttk.Frame(pt); tr.pack(fill=tk.X, pady=2)
+        ttk.Label(tr, text="Timestep (ps):").pack(side=tk.LEFT)
+        self._pr_timestep = tk.DoubleVar(value=0.001)
+        ttk.Spinbox(tr, from_=0.0001, to=10.0, increment=0.0001, textvariable=self._pr_timestep, width=8).pack(side=tk.RIGHT)
+        ttk.Button(pt, text="加载", command=self._load_pr_traj).pack(fill=tk.X, pady=2)
+        self._pr_load_status = ttk.Label(pt, text="", foreground="gray")
+        self._pr_load_status.pack(anchor="w")
 
         gg = ttk.LabelFrame(s, text="原子分组", padding=4)
         gg.pack(fill=tk.X, padx=2, pady=2)
@@ -956,6 +987,18 @@ class App:
         self._summary_text = tk.Text(outer, wrap=tk.WORD, font=("Consolas", 10),
                                      state=tk.DISABLED)
         self._summary_text.pack(fill=tk.BOTH, expand=True, padx=4, pady=4)
+
+    def _build_log_tab(self):
+        outer = ttk.Frame(self._notebook)
+        self._notebook.add(outer, text="日志")
+        self._log_text = tk.Text(outer, wrap=tk.WORD, font=("Consolas", 9),
+                                 state=tk.DISABLED, bg="#1e1e1e", fg="#d4d4d4",
+                                 insertbackground="white")
+        sb = ttk.Scrollbar(outer, command=self._log_text.yview)
+        self._log_text.configure(yscrollcommand=sb.set)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self._log_text.pack(fill=tk.BOTH, expand=True, padx=4, pady=4)
+        self._log_entries = []
 
     # ═══════════════════════════════════════
     # Image rendering
@@ -1264,6 +1307,8 @@ class App:
             cb.pack(anchor="w", padx=4, pady=1)
 
     def _build_vd_type_checkboxes(self, types):
+        if not hasattr(self, "_vd_type_frame"):
+            return
         for w in self._vd_type_frame.winfo_children():
             w.destroy()
         self._vd_type_vars.clear()
@@ -1357,6 +1402,10 @@ class App:
             self._run_shf_task(task)
         elif task["type"] == "vdos":
             self._run_vd_task(task)
+        elif task["type"] == "vdos_kl":
+            self._run_kl_task(task)
+        elif task["type"] == "vdos_iar":
+            self._run_iar_task(task)
         elif task["type"] == "ppr":
             self._run_pr_task(task)
         else:
@@ -2247,16 +2296,26 @@ class App:
 
     def _on_ie_task_done(self, task, results):
         self._active_task_id = None
-        task["results"] = results; task["status"] = "done"
+        task["results"] = results
+        if results and "_error" in results:
+            task["status"] = "failed"
+            task["error"] = results["_error"]["error"]
+            self._status(f"{task['name']} 失败")
+        else:
+            task["status"] = "done"
+            elapsed = self.state.ifenergy.get("elapsed", 0)
+            self._status(f"{task['name']} 完成 ({elapsed:.1f}s)")
         self.ie_results = results
-        elapsed = self.state.ifenergy.get("elapsed", 0)
-        self._status(f"{task['name']} 完成 ({elapsed:.1f}s)")
         self._refresh_task_list(); self._render_ie_table(); self._draw_summary()
 
     def _render_ie_table(self):
         results = getattr(self, "ie_results", None)
-        if not results or "_error" in results:
-            messagebox.showinfo("导出", "没有可导出的数据，请先计算。", parent=self.root); return
+        if not results:
+            return
+        if "_error" in results:
+            err_msg = results["_error"].get("error", "Unknown error")
+            messagebox.showerror("计算失败", f"相互作用能计算失败:\n{err_msg}", parent=self.root)
+            return
         data_rows = []; cols = ["Pair", "N_atoms", "E_int/eV", "E_ads/eV", "W_ad/(J/m2)"]
         for k, r in results.items():
             if r.get("error"): continue
@@ -2377,20 +2436,57 @@ class App:
         self.state.spectral_hf["channels"] = dict(self.state.spectral_hf["channels"])
         # Progress window
         pw = tk.Toplevel(self.root); pw.title("频谱热流进度")
-        pw.geometry("420x180"); pw.transient(self.root)
+        pw.geometry("460x200"); pw.transient(self.root)
         pw_lbl = ttk.Label(pw, text="Initializing...", font=("", 10))
-        pw_lbl.pack(pady=10, padx=10, fill=tk.X)
+        pw_lbl.pack(pady=(12, 2), padx=12, fill=tk.X)
+        pw_file = ttk.Label(pw, text="", font=("", 9), foreground="#555")
+        pw_file.pack(pady=0, padx=12, fill=tk.X)
         pw_detail = ttk.Label(pw, text="", font=("", 8), foreground="gray")
-        pw_detail.pack(pady=5, padx=10, fill=tk.X)
-        pw_bar = ttk.Progressbar(pw, mode="determinate", length=380)
-        pw_bar.pack(pady=10, padx=10)
+        pw_detail.pack(pady=(6, 0), padx=12, fill=tk.X)
+        pw_bar = ttk.Progressbar(pw, mode="determinate", length=420)
+        pw_bar.pack(pady=(8, 12), padx=12)
+        # Shared state: background thread ONLY writes here (no tkinter access).
+        # Main thread polls via _poll_shf_progress → 100% thread-safe.
+        _latest = {"current": 0, "total": 0, "phase": ""}
         def update_prog(current, total, phase):
-            if pw.winfo_exists():
-                pct = min(int(current / total * 100), 100) if total > 0 else 0
-                pw_bar["value"] = pct
-                pw_lbl["text"] = f"{phase}: {current}/{total}"
-                pw_detail["text"] = f"Phase: {phase}"
-                pw.update()
+            _latest["current"] = current
+            _latest["total"] = total
+            _latest["phase"] = phase
+
+        def _poll_shf_progress():
+            if not pw.winfo_exists(): return
+            cur, tot, ph = _latest["current"], _latest["total"], _latest["phase"]
+            if tot > 0:
+                pw_bar["value"] = min(int(cur / tot * 100), 100)
+            if ph == "Counting frames...":
+                pw_lbl["text"] = "正在统计帧数..."
+                pw_file["text"] = f"已扫描 0/{tot} 个文件"
+                pw_detail["text"] = ""
+            elif ph and ph.startswith("scan:"):
+                fn = ph.replace("scan:", "")
+                pw_lbl["text"] = "正在统计帧数..."
+                pw_file["text"] = f"已扫描 {cur}/{tot}: {fn}"
+                pw_detail["text"] = ""
+            elif ph == "Reading trajectories...":
+                pw_lbl["text"] = "准备读取轨迹数据..."
+                pw_file["text"] = ""
+                pw_detail["text"] = ""
+            elif ph == "FFT segments":
+                pw_lbl["text"] = "正在计算 FFT 频谱..."
+                pw_file["text"] = ""
+                pw_detail["text"] = f"Welch 分段: {cur}/{tot}"
+            elif ph and ph.startswith("FFT:"):
+                ch_name = ph.replace("FFT: ", "")
+                pw_lbl["text"] = f"FFT 计算: {ch_name}"
+                pw_file["text"] = ""
+                pw_detail["text"] = f"通道 {cur}/{tot}"
+            else:
+                pw_lbl["text"] = f"读取: {ph}"
+                pw_file["text"] = f"当前帧 {cur:,} / {tot:,}"
+                pw_detail["text"] = ""
+            self.root.after(150, _poll_shf_progress)
+
+        self.root.after(150, _poll_shf_progress)  # start polling
 
         task["status"] = "running"; self._active_task_id = task["id"]
         self._refresh_task_list(); self._status("计算频谱热流...")
@@ -2398,24 +2494,52 @@ class App:
             self.root.after(0, lambda: self._on_shf_done(task, r, pw))
         def on_error(m):
             self.root.after(0, lambda: self._on_shf_error(task, m, pw))
-        task["thread"] = ComputeThread(self.state, lambda s: shf_compute(s, progress_cb=update_prog), "spectral_hf", None, on_done, on_error)
+
+        def _compute_safe(state):
+            import traceback as _tb
+            try:
+                return shf_compute(state, progress_cb=update_prog)
+            except Exception:
+                import datetime as _dt
+                log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                        "shf_error.log")
+                with open(log_path, "w", encoding="utf-8") as _f:
+                    _f.write(f"Time: {_dt.datetime.now()}\n")
+                    _f.write(f"sys.executable: {sys.executable}\n")
+                    _tb.print_exc(file=_f)
+                raise
+
+        task["thread"] = ComputeThread(self.state, _compute_safe, "spectral_hf", None, on_done, on_error)
         task["thread"].start()
 
     def _on_shf_done(self, task, results, pw):
         if pw.winfo_exists(): pw.destroy()
-        task["results"] = results; task["status"] = "done"
+        task["results"] = results
+        if results and "_error" in results:
+            task["status"] = "failed"
+            task["error"] = results["_error"]["error"]
+            self._status(f"{task['name']} 失败")
+        else:
+            task["status"] = "done"
+            elapsed = self.state.spectral_hf.get("elapsed", 0)
+            self._status(f"{task['name']} 完成 ({elapsed:.1f}s)" if elapsed else f"{task['name']} 完成")
         self.shf_results = results
-        self._status(f"{task['name']} 完成")
         self._refresh_task_list(); self._render_shf(); self._draw_summary()
 
     def _on_shf_error(self, task, msg, pw):
         if pw.winfo_exists(): pw.destroy()
         task["status"] = "failed"; task["error"] = msg
+        self.shf_results = {"_error": {"error": msg}}
         self._status(f"{task['name']} 失败"); self._refresh_task_list()
+        self._render_shf(); self._draw_summary()
 
     def _render_shf(self):
         results = getattr(self, "shf_results", None)
-        if not results or "_error" in results: return
+        if not results: return
+        if "_error" in results:
+            err_msg = results["_error"].get("error", "Unknown error")
+            messagebox.showerror("计算失败", f"频谱热流计算失败:\n{err_msg}", parent=self.root)
+            return
         valid = {k: v for k, v in results.items() if not k.startswith("_") and v.get("error") is None}
         if not valid: return
         area = results.get("_area", 0)
@@ -2435,8 +2559,11 @@ class App:
 
     def _export_shf_img(self):
         results = getattr(self, "shf_results", None)
-        if not results or "_error" in results:
+        if not results:
             messagebox.showinfo("导出", "没有可导出的数据，请先计算。", parent=self.root); return
+        if "_error" in results:
+            err_msg = results["_error"].get("error", "Unknown error")
+            messagebox.showerror("计算失败", f"频谱热流计算失败:\n{err_msg}", parent=self.root); return
         path = filedialog.asksaveasfilename(parent=self.root, title="导出频谱图",
             defaultextension=".png", filetypes=[("PNG","*.png"),("SVG","*.svg"),("All","*.*")])
         if not path: return
@@ -2459,8 +2586,11 @@ class App:
 
     def _export_shf_data(self):
         results = getattr(self, "shf_results", None)
-        if not results or "_error" in results:
+        if not results:
             messagebox.showinfo("导出", "没有可导出的数据，请先计算。", parent=self.root); return
+        if "_error" in results:
+            err_msg = results["_error"].get("error", "Unknown error")
+            messagebox.showerror("计算失败", f"频谱热流计算失败:\n{err_msg}", parent=self.root); return
         for fn, (hdr, arr) in shf_export(results).items():
             path = filedialog.asksaveasfilename(parent=self.root, title=f"导出 {fn}", initialfile=fn,
                 filetypes=[("Text","*.txt"),("All","*.*")])
@@ -2471,34 +2601,45 @@ class App:
     # ═══════════════════════════════════════
     # VDOS helpers
     # ═══════════════════════════════════════
-    def _add_vd_group(self):
-        nm = self._vd_gname.get().strip()
-        if not nm: return
-        tids = [tid for tid, var in self._vd_type_vars.items() if var.get()]
-        if not tids: messagebox.showinfo("提示", "请选择类型。", parent=self.root); return
-        self.state.vdos["groups"][nm] = tids
-        self._vd_glist.insert(tk.END, f"{nm}: {tids}")
-        self._vd_gname.set("")
+    def _browse_vd_vacf(self):
+        paths = filedialog.askopenfilenames(parent=self.root, title="选择 VACF 文件(可多选)",
+            filetypes=[("DAT","*.dat"),("TXT","*.txt"),("All","*.*")])
+        if paths:
+            self._vd_vacf_path.set("; ".join(paths))
 
-    def _remove_vd_group(self):
-        sel = self._vd_glist.curselection()
+    def _add_vd_vacf(self):
+        label = self._vd_vacf_label.get().strip()
+        paths_str = self._vd_vacf_path.get().strip()
+        if not paths_str:
+            messagebox.showinfo("提示", "请选择 VACF 文件。", parent=self.root); return
+        paths = [p.strip() for p in paths_str.split(";") if p.strip()]
+        for i, path in enumerate(paths):
+            lbl = label if label and len(paths) == 1 else (label or os.path.splitext(os.path.basename(path))[0])
+            if len(paths) > 1:
+                lbl = f"{lbl}_{i+1}" if label else os.path.splitext(os.path.basename(path))[0]
+            self.state.vdos["vacf_files"][lbl] = path
+            self._vd_vacf_list.insert(tk.END, f"{lbl}: {os.path.basename(path)}")
+        self._vd_vacf_label.set(""); self._vd_vacf_path.set("")
+
+    def _remove_vd_vacf(self):
+        sel = self._vd_vacf_list.curselection()
         if sel:
-            nm = self._vd_glist.get(sel[0]).split(":")[0]
-            del self.state.vdos["groups"][nm]; self._vd_glist.delete(sel[0])
+            label = self._vd_vacf_list.get(sel[0]).split(":")[0]
+            del self.state.vdos["vacf_files"][label]
+            self._vd_vacf_list.delete(sel[0])
 
     def _add_vd_task(self):
-        if not self.state.vdos["groups"]:
-            messagebox.showinfo("提示", "请至少添加一个分组。", parent=self.root); return
+        if not self.state.vdos.get("vacf_files"):
+            messagebox.showinfo("提示", "请至少添加一个 VACF 文件。", parent=self.root); return
         self._task_counter += 1
         tn = self._vd_task_name.get().strip() or f"VDOS #{self._task_counter}"
         self._vd_task_name.set("")
-        self.state.vdos["groups"] = dict(self.state.vdos["groups"])
+        self.state.vdos["vacf_files"] = dict(self.state.vdos["vacf_files"])
         self.state.vdos["window"] = self._vd_win.get()
         self.state.vdos["max_freq"] = self._vd_mf.get()
         self.state.vdos["smooth_method"] = self._vd_sm.get()
         self.state.vdos["smooth_window"] = self._vd_sw.get()
-        rp = self._read_region_params(self._vd_region_vars)
-        for k, v in rp.items(): self.state.vdos[k] = v
+        self.state.vdos["_timestep"] = self._vd_timestep.get()
         task = {"id": self._task_counter, "type": "vdos", "name": tn, "params": {},
                 "status": "queued", "thread": None, "results": None, "error": None}
         self._tasks.append(task); self._refresh_task_list()
@@ -2515,28 +2656,53 @@ class App:
         task["thread"].start()
 
     def _on_vd_done(self, task, results):
-        task["results"] = results; task["status"] = "done"
+        task["results"] = results
+        if results and "_error" in results:
+            task["status"] = "failed"
+            task["error"] = results["_error"]["error"]
+            self._status(f"{task['name']} 失败")
+        else:
+            task["status"] = "done"
+            self._status(f"{task['name']} 完成")
         self.vd_results = results
-        self._status(f"{task['name']} 完成"); self._refresh_task_list()
-        self._render_vd(); self._draw_summary()
+        self._refresh_task_list(); self._render_vd(); self._draw_summary()
+        # Update K-L/IAR prerequisite status
+        self._update_vd_kl_iar_status()
 
     def _render_vd(self):
         results = getattr(self, "vd_results", None)
-        if not results or "_error" in results: return
+        if not results: return
+        if "_error" in results:
+            messagebox.showerror("计算失败", f"VDOS 计算失败:\n{results['_error']['error']}", parent=self.root)
+            return
         valid = {k: v for k, v in results.items() if not k.startswith("_") and v.get("error") is None}
         if not valid: return
         info = results.get("_info", "")
+        mode = self._vd_chart_mode.get()
+        colors = ["#1f77b4","#ff7f0e","#2ca02c","#d62728","#9467bd","#8c564b","#e377c2","#7f7f7f"]
         def _draw():
-            colors = ["#1f77b4","#ff7f0e","#2ca02c","#d62728","#9467bd","#8c564b","#e377c2","#7f7f7f"]
-            fig = self._mk_fig(); ax = fig.add_subplot(111)
-            for idx, (k, d) in enumerate(valid.items()):
-                c = colors[idx % len(colors)]
-                y = d.get("vdos_smooth", d["vdos_raw"])
-                ax.plot(d["freq"], y, color=c, linewidth=1.5, label=f"{k} ({d.get('n_atoms',0)} at)")
-            ax.set_xlabel("Frequency (THz)"); ax.set_ylabel("VDOS")
-            if info: ax.set_title(info)
-            ax.legend(fontsize=7, frameon=False)
-            self._show_in_label(self._vd_plot, self._figure_to_png(fig))
+            if mode == "叠加":
+                fig = self._mk_fig(); ax = fig.add_subplot(111)
+                for idx, (k, d) in enumerate(valid.items()):
+                    c = colors[idx % len(colors)]
+                    y = d.get("vdos_smooth", d["vdos_raw"])
+                    ax.plot(d["freq"], y, color=c, linewidth=1.5, label=k)
+                ax.set_xlabel("Frequency (THz)"); ax.set_ylabel("VDOS")
+                if info: ax.set_title(info)
+                ax.legend(fontsize=7, frameon=False)
+                self._show_in_label(self._vd_plot, self._figure_to_png(fig))
+            else:
+                n = len(valid)
+                rows = (n + 1) // 2
+                fig = self._mk_fig(figsize=(8, 3 * rows))
+                for idx, (k, d) in enumerate(valid.items()):
+                    ax = fig.add_subplot(rows, min(2, n), idx + 1)
+                    y = d.get("vdos_smooth", d["vdos_raw"])
+                    ax.plot(d["freq"], y, color=colors[idx % len(colors)], linewidth=1.5)
+                    ax.set_title(k, fontsize=9)
+                    ax.set_xlabel("Freq (THz)"); ax.set_ylabel("VDOS")
+                fig.subplots_adjust(hspace=0.4, wspace=0.3, left=0.1, right=0.95, top=0.95, bottom=0.1)
+                self._show_in_label(self._vd_plot, self._figure_to_png(fig))
         self.root.after(0, _draw)
 
     def _export_vd_data(self):
@@ -2549,6 +2715,111 @@ class App:
             if path:
                 with open(path, "wb") as f: f.write(build_download_buffer(arr, hdr).read())
         self._status("导出完成。")
+
+    def _update_vd_kl_iar_status(self):
+        """Update K-L and IAR prerequisite labels after VDOS/KL computation."""
+        vd_ok = getattr(self, "vd_results", None) is not None
+        if hasattr(self, "_vd_kl_status"):
+            self._vd_kl_status.config(
+                text="VDOS 已就绪，可计算 K-L" if vd_ok else "需先计算 VDOS",
+                foreground="green" if vd_ok else "gray")
+        # Update KL combo values from VACF labels
+        vd = getattr(self, "vd_results", None)
+        labels = [k for k in (vd or {}).keys() if not k.startswith("_") and not (vd.get(k) or {}).get("error")] if vd else []
+        if hasattr(self, "_vd_kl_cb1"):
+            self._vd_kl_cb1["values"] = labels
+            self._vd_kl_cb2["values"] = labels
+            if labels:
+                self._vd_kl_cb1.current(0)
+                self._vd_kl_cb2.current(min(1, len(labels)-1))
+        # Update IAR status
+        if hasattr(self, "_vd_iar_status"):
+            kl = self.state.vdos.get("kl_results")
+            iar_count = 0
+            if kl and "_error" not in kl:
+                iar_count = sum(1 for r in kl.values() if isinstance(r, dict) and r.get("KL_AB", 0) > 1.0)
+            if iar_count:
+                self._vd_iar_status.config(text=f"KL>1 的对: {iar_count}", foreground="green")
+            else:
+                self._vd_iar_status.config(text="需先计算 K-L 散度" if not kl else "无 KL>1 配对", foreground="gray")
+
+    def _add_kl_task(self):
+        vd = getattr(self, "vd_results", None)
+        if not vd or "_error" in vd:
+            messagebox.showinfo("提示", "请先计算 VDOS。", parent=self.root); return
+        if not self.state.vdos["kl_pairs"]:
+            messagebox.showinfo("提示", "请添加 K-L 配对。", parent=self.root); return
+        self._task_counter += 1
+        tn = f"K-L #{self._task_counter}"
+        self.state.vdos["kl_min_freq"] = self._vd_kl_mi.get()
+        self.state.vdos["kl_max_freq"] = self._vd_kl_ma.get()
+        task = {"id": self._task_counter, "type": "vdos_kl", "name": tn, "params": {},
+                "status": "queued", "thread": None, "results": None, "error": None}
+        self._tasks.append(task); self._refresh_task_list()
+        self._status(f"已添加: {task['name']}")
+        self._run_kl_task(task)
+
+    def _add_iar_task(self):
+        kl = self.state.vdos.get("kl_results")
+        if not kl or "_error" in kl:
+            messagebox.showinfo("提示", "请先计算 K-L 散度。", parent=self.root); return
+        iar_count = sum(1 for r in kl.values() if isinstance(r, dict) and r.get("KL_AB", 0) > 1.0)
+        if not iar_count:
+            messagebox.showinfo("提示", "没有 KL>1 的配对，无需计算 IAR。", parent=self.root); return
+        traj = self._vd_iar_traj.get().strip()
+        if not traj:
+            messagebox.showinfo("提示", "请选择低温力轨迹文件。", parent=self.root); return
+        self._task_counter += 1
+        tn = f"IAR #{self._task_counter}"
+        self.state.vdos["traj_low_T"] = traj
+        self.state.vdos["iar_window"] = self._vd_iar_w.get()
+        task = {"id": self._task_counter, "type": "vdos_iar", "name": tn, "params": {},
+                "status": "queued", "thread": None, "results": None, "error": None}
+        self._tasks.append(task); self._refresh_task_list()
+        self._status(f"已添加: {task['name']}")
+        self._run_iar_task(task)
+
+    def _run_kl_task(self, task):
+        task["status"] = "running"; self._active_task_id = task["id"]
+        self._refresh_task_list(); self._status("计算 K-L...")
+        class _S: pass
+        s = _S(); s.vdos = {}
+        for k, v in self.state.vdos.items(): s.vdos[k] = v
+        s.vd_results = getattr(self, "vd_results", None)
+        from analyzers.vdos.engine import compute_kl
+        def do_kl(st):
+            return compute_kl(s)
+        def on_done(r):
+            self.root.after(0, lambda: self._on_kl_done(task, r))
+        def on_error(m):
+            self.root.after(0, lambda: self._on_task_error(task, m))
+        task["thread"] = ComputeThread(self.state, do_kl, "vdos", None, on_done, on_error)
+        task["thread"].start()
+
+    def _run_iar_task(self, task):
+        task["status"] = "running"; self._active_task_id = task["id"]
+        self._refresh_task_list(); self._status("计算 IAR...")
+        from analyzers.vdos.engine import compute_iar
+        def on_done(r):
+            self.root.after(0, lambda: self._on_iar_done(task, r))
+        def on_error(m):
+            self.root.after(0, lambda: self._on_task_error(task, m))
+        task["thread"] = ComputeThread(self.state, compute_iar, "vdos", None, on_done, on_error)
+        task["thread"].start()
+
+    def _on_kl_done(self, task, results):
+        task["results"] = results; task["status"] = "done"
+        self.state.vdos["kl_results"] = results
+        self.vd_kl_results = results
+        self._status(f"{task['name']} 完成"); self._refresh_task_list()
+        self._update_vd_kl_iar_status(); self._render_kl_table()
+
+    def _on_iar_done(self, task, results):
+        task["results"] = results; task["status"] = "done"
+        self.state.vdos["iar_results"] = results
+        self.vd_iar_results = results
+        self._status(f"{task['name']} 完成"); self._refresh_task_list()
+        self._render_iar_table()
 
     def _add_kl_pair(self):
         g1 = self._vd_kl_cb1.get(); g2 = self._vd_kl_cb2.get()
@@ -2655,6 +2926,51 @@ class App:
             img = tk.PhotoImage(data=buf.read())
             self._vd_iar_label.configure(image=img); self._vd_iar_label._photo = img
         self.root.after(0, _draw)
+
+    # ═══════════════════════════════════════
+    # PPR helpers
+    # ═══════════════════════════════════════
+    def _browse_pr_traj(self):
+        path = filedialog.askopenfilename(parent=self.root, title="选择速度轨迹",
+            filetypes=[("XYZ","*.xyz"),("LAMMPS Trj","*.lammpstrj"),("All","*.*")])
+        if path: self._pr_traj_path.set(path)
+
+    def _load_pr_traj(self):
+        traj = self._pr_traj_path.get().strip()
+        if not traj:
+            messagebox.showinfo("提示", "请先选择轨迹文件。", parent=self.root); return
+        data = self._data_var.get().strip()
+        ts = self._pr_timestep.get()
+        self._pr_load_status.config(text="加载中...", foreground="orange")
+        # Progress popup
+        pw = tk.Toplevel(self.root); pw.title("加载轨迹")
+        pw.geometry("380x100"); pw.transient(self.root)
+        ttk.Label(pw, text="正在读取速度轨迹，请稍候...", font=("", 10)).pack(pady=(12, 4))
+        pw_bar = ttk.Progressbar(pw, mode="indeterminate", length=340)
+        pw_bar.pack(pady=(4, 12), padx=12); pw_bar.start(20)
+        def _do_load():
+            try:
+                from analyzers.vdos.engine import load_velocity_trajectory
+                u, types, n_frames, err = load_velocity_trajectory(data, traj, ts)
+            except Exception as e:
+                u, types, n_frames, err = None, [], 0, str(e)
+            self.root.after(0, lambda: self._on_pr_loaded(u, types, n_frames, err, traj, ts, pw))
+        import threading
+        threading.Thread(target=_do_load, daemon=True).start()
+
+    def _on_pr_loaded(self, u, types, n_frames, err, traj, ts, pw):
+        if pw.winfo_exists(): pw.destroy()
+        if err:
+            self._pr_load_status.config(text=f"失败: {err}", foreground="red")
+            return
+        self.state.ppr["_u"] = u
+        self.state.ppr["_traj_path"] = traj
+        self.state.ppr["_timestep"] = ts
+        self._build_pr_type_checkboxes(types)
+        self._pr_load_status.config(
+            text=f"已加载: {n_frames} 帧, {len(types)} 种类型", foreground="green")
+        self._status(f"PPR 轨迹已加载 — {n_frames} 帧")
+
     def _add_pr_group(self):
         nm = self._pr_gname.get().strip()
         if not nm: return
@@ -2673,6 +2989,8 @@ class App:
     def _add_pr_task(self):
         if not self.state.ppr["groups"]:
             messagebox.showinfo("提示", "请至少添加一个分组。", parent=self.root); return
+        if not self.state.ppr.get("_u") and not self.state.universe:
+            messagebox.showinfo("提示", "请先加载含速度的轨迹文件。", parent=self.root); return
         self._task_counter += 1
         tn = self._pr_task_name.get().strip() or f"PPR #{self._task_counter}"
         self._pr_task_name.set("")
@@ -2682,6 +3000,8 @@ class App:
         self.state.ppr["smooth_method"] = self._pr_sm.get()
         self.state.ppr["smooth_window"] = self._pr_sw.get()
         self.state.ppr["exclude_frozen"] = self._pr_ef.get()
+        self.state.ppr["_traj_path"] = self._pr_traj_path.get()
+        self.state.ppr["_timestep"] = self._pr_timestep.get()
         rp = self._read_region_params(self._pr_region_vars)
         for k, v in rp.items(): self.state.ppr[k] = v
         task = {"id": self._task_counter, "type": "ppr", "name": tn, "params": {},
@@ -2690,34 +3010,96 @@ class App:
         self._status(f"已添加: {task['name']}")
 
     def _run_pr_task(self, task):
+        # Progress window (same pattern as SHF)
+        pw = tk.Toplevel(self.root); pw.title("PPR 进度")
+        pw.geometry("460x180"); pw.transient(self.root)
+        pw_lbl = ttk.Label(pw, text="Initializing...", font=("", 10))
+        pw_lbl.pack(pady=(12, 2), padx=12, fill=tk.X)
+        pw_detail = ttk.Label(pw, text="", font=("", 9), foreground="#555")
+        pw_detail.pack(pady=0, padx=12, fill=tk.X)
+        pw_bar = ttk.Progressbar(pw, mode="determinate", length=420)
+        pw_bar.pack(pady=(8, 12), padx=12)
+        _latest = {"current": 0, "total": 0, "phase": ""}
+        def update_prog(current, total, phase):
+            _latest["current"] = current
+            _latest["total"] = total
+            _latest["phase"] = phase
+
+        def _poll():
+            if not pw.winfo_exists(): return
+            cur, tot, ph = _latest["current"], _latest["total"], _latest["phase"]
+            if tot > 0:
+                pw_bar["value"] = min(int(cur / tot * 100), 100)
+            if ph == "PPR: subprocess":
+                pw_lbl["text"] = "正在计算 PPR (子进程)..."
+                pw_detail["text"] = ""
+            elif ph:
+                pw_lbl["text"] = f"{ph}"
+                pw_detail["text"] = f"{cur:,} / {tot:,}" if tot > 0 else ""
+            self.root.after(150, _poll)
+
+        self.root.after(150, _poll)
         task["status"] = "running"; self._active_task_id = task["id"]
         self._refresh_task_list(); self._status("计算 PPR...")
+
         def on_done(r):
-            self.root.after(0, lambda: self._on_pr_done(task, r))
+            self.root.after(0, lambda: self._on_pr_done(task, r, pw))
         def on_error(m):
-            self.root.after(0, lambda: self._on_task_error(task, m))
-        task["thread"] = ComputeThread(self.state, pr_compute, "ppr", None, on_done, on_error)
+            self.root.after(0, lambda: self._on_pr_error(task, m, pw))
+
+        def _compute_safe(state):
+            try:
+                return pr_compute(state, progress_cb=update_prog)
+            except Exception:
+                import traceback, datetime
+                log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ppr_error.log")
+                with open(log_path, "w", encoding="utf-8") as f:
+                    f.write(f"Time: {datetime.datetime.now()}\n")
+                    traceback.print_exc(file=f)
+                raise
+
+        task["thread"] = ComputeThread(self.state, _compute_safe, "ppr", None, on_done, on_error)
         task["thread"].start()
 
-    def _on_pr_done(self, task, results):
-        task["results"] = results; task["status"] = "done"
+    def _on_pr_done(self, task, results, pw):
+        if pw.winfo_exists(): pw.destroy()
+        task["results"] = results
+        if results and "_error" in results:
+            task["status"] = "failed"
+            task["error"] = results["_error"]["error"]
+            self._status(f"{task['name']} 失败")
+        else:
+            task["status"] = "done"
+            self._status(f"{task['name']} 完成")
         self.pr_results = results
-        self._status(f"{task['name']} 完成"); self._refresh_task_list()
+        self._refresh_task_list(); self._render_pr(); self._draw_summary()
+
+    def _on_pr_error(self, task, msg, pw):
+        if pw.winfo_exists(): pw.destroy()
+        task["status"] = "failed"; task["error"] = msg
+        self.pr_results = {"_error": {"error": msg}}
+        self._status(f"{task['name']} 失败"); self._refresh_task_list()
         self._render_pr(); self._draw_summary()
 
     def _render_pr(self):
         results = getattr(self, "pr_results", None)
-        if not results or "_error" in results: return
+        if not results: return
+        if "_error" in results:
+            messagebox.showerror("计算失败", f"PPR 计算失败:\n{results['_error']['error']}", parent=self.root)
+            return
         valid = {k: v for k, v in results.items() if not k.startswith("_") and v.get("error") is None}
         if not valid: return
         info = results.get("_info", "")
+        style = self._plot_style.get()
         def _draw():
             colors = ["#1f77b4","#ff7f0e","#2ca02c","#d62728","#9467bd","#8c564b","#e377c2","#7f7f7f"]
             fig = self._mk_fig(); ax = fig.add_subplot(111)
             for idx, (k, d) in enumerate(valid.items()):
                 c = colors[idx % len(colors)]
                 y = d.get("ppr_smooth", d["ppr_raw"])
-                ax.plot(d["freq"], y, color=c, linewidth=1.5, label=f"{k} ({d.get('n_atoms',0)} at)")
+                na = d.get('n_atoms', 0)
+                leg = f"{k} ({na} at)" if na else k
+                ax.plot(d["freq"], y, style, color=c, markersize=4, linewidth=1.5, label=leg)
             ax.set_xlabel("Frequency (THz)"); ax.set_ylabel("PPR")
             ax.set_ylim(0, 1)
             if info: ax.set_title(info)
@@ -2930,6 +3312,19 @@ class App:
 
     def _status(self, msg):
         self._status_var.set(msg)
+        # Also write to log tab
+        import datetime
+        ts = datetime.datetime.now().strftime("%H:%M:%S")
+        entry = f"[{ts}] {msg}\n"
+        self._log_entries.append(entry)
+        if hasattr(self, "_log_text"):
+            try:
+                self._log_text.configure(state=tk.NORMAL)
+                self._log_text.insert(tk.END, entry)
+                self._log_text.see(tk.END)
+                self._log_text.configure(state=tk.DISABLED)
+            except Exception:
+                pass
 
 
 def main():

@@ -1,6 +1,12 @@
 """MD Analysis Toolkit — Streamlit entry point."""
 from __future__ import annotations
-import json
+import os, json
+
+# ── Force single-threaded BLAS/MKL — MUST be set BEFORE numpy import ──
+for _key in ("MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+             "OMP_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_key, "1")
+
 import streamlit as st
 import numpy as np
 import plotly.graph_objects as go

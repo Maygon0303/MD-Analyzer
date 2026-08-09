@@ -23,13 +23,15 @@ def parse_in_file(filepath):
         text = f.read()
     lines = text.split('\n')
     result = {"pair_coeffs": [], "bond_coeffs": [], "angle_coeffs": [],
-              "charges": {}, "pair_style": "", "groups": {}}
+              "charges": {}, "pair_style": "", "kspace_style": "", "groups": {}}
     for line in lines:
         s = line.strip()
         if not s or s.startswith('#'):
             continue
         if s.startswith('pair_style'):
             result["pair_style"] = s
+        elif s.startswith('kspace_style'):
+            result["kspace_style"] = s
         elif s.startswith('pair_coeff'):
             result["pair_coeffs"].append(s)
         elif s.startswith('bond_coeff'):
@@ -80,7 +82,7 @@ def compute(state: object) -> dict:
         in_params = parse_in_file(in_file)
     else:
         in_params = {"pair_coeffs": [], "bond_coeffs": [], "angle_coeffs": [],
-                     "charges": {}, "pair_style": ""}
+                     "charges": {}, "pair_style": "", "kspace_style": ""}
     if not groups:
         groups = in_params.get("groups", {})
     all_types = sorted(set().union(*groups.values())) if groups else [t for t, _ in state.atom_types]
@@ -143,30 +145,102 @@ def compute(state: object) -> dict:
     return results
 
 
+def _fix_data_file(data_file):
+    """Create a temp copy of data file with all image flags zeroed.
+
+    Some LAMMPS data files contain non-zero image flags that cause
+    "Bond atom missing in image check" errors after delete_atoms.
+    This preprocessor zeroes ix/iy/iz for all atoms in the Atoms section.
+    """
+    import tempfile
+    with open(data_file, 'r') as f:
+        lines = f.readlines()
+
+    in_atoms = False
+    fixed_lines = []
+
+    for line in lines:
+        stripped = line.strip()
+        lower = stripped.lower()
+
+        # Track Atoms section boundaries
+        if lower.startswith('atoms'):
+            in_atoms = True
+            fixed_lines.append(line)
+            continue
+        if in_atoms:
+            # Section terminators: empty line, next header, or section keyword
+            if (stripped == '' or
+                lower.startswith('velocities') or
+                lower.startswith('bonds') or
+                lower.startswith('angles') or
+                lower.startswith('dihedrals') or
+                lower.startswith('impropers') or
+                lower.startswith('pair coeffs') or
+                lower.startswith('bond coeffs') or
+                lower.startswith('angle coeffs')):
+                in_atoms = False
+                fixed_lines.append(line)
+                continue
+            # Process atom data line
+            if stripped and not stripped.startswith('#'):
+                # Extract comment if present
+                comment = ''
+                clean_line = stripped
+                if '#' in stripped:
+                    idx = stripped.index('#')
+                    comment = ' ' + stripped[idx:]
+                    clean_line = stripped[:idx].strip()
+                parts = clean_line.split()
+                try:
+                    int(parts[0])  # atom ID
+                    # Pad to 10 fields minimum (atom_style full)
+                    while len(parts) < 10:
+                        parts.append('0')
+                    # Zero image flags: fields 7,8,9 (0-indexed: ix,iy,iz)
+                    parts[7] = parts[8] = parts[9] = '0'
+                    fixed_lines.append(' '.join(parts) + comment + '\n')
+                except (ValueError, IndexError):
+                    fixed_lines.append(line)
+            else:
+                fixed_lines.append(line)
+        else:
+            fixed_lines.append(line)
+
+    fd, tmp_path = tempfile.mkstemp(suffix='.data', prefix='md_ie_')
+    with os.fdopen(fd, 'w') as f:
+        f.writelines(fixed_lines)
+    return tmp_path
+
+
 def _run_lammps(data_file, keep_types, params, iface_mode, region, state):
     """Run LAMMPS run 0 for given atom types, return (PE, natoms)."""
+    import gc
     from lammps import lammps
     os.environ['OMP_NUM_THREADS'] = '1'
+    # Preprocess data file: zero image flags to avoid bond-check errors
+    fixed_data = _fix_data_file(data_file)
     lmp = lammps(cmdargs=["-log", "none", "-screen", "none", "-nocite"])
     try:
         lmp.command("units metal"); lmp.command("dimension 3")
         lmp.command("boundary p p p"); lmp.command("atom_style full")
         lmp.command("neighbor 2.0 bin"); lmp.command("neigh_modify every 1 delay 0 check yes")
         lmp.command("timestep 0.0005")
+        lmp.command("bond_style harmonic"); lmp.command("angle_style harmonic")
         if params.get("pair_style"):
             lmp.command(params["pair_style"])
-        lmp.command("bond_style harmonic"); lmp.command("angle_style harmonic")
-        lmp.command(f"read_data {data_file}")
-        # Apply force field
-        for cmd in params.get("pair_coeffs", []):
-            lmp.command(cmd)
-        for cmd in params.get("bond_coeffs", []):
-            lmp.command(cmd)
-        for cmd in params.get("angle_coeffs", []):
-            lmp.command(cmd)
-        for tid, charge in params.get("charges", {}).items():
-            lmp.command(f"set type {tid} charge {charge}")
-        lmp.command("kspace_style pppm 1.0e-5")
+        lmp.command(f"read_data {fixed_data}")
+        # Batch all force-field commands via commands_string (matching original script)
+        cmds = []
+        cmds.extend(params.get("pair_coeffs", []))
+        cmds.extend(params.get("bond_coeffs", []))
+        cmds.extend(params.get("angle_coeffs", []))
+        for tid in sorted(params.get("charges", {}).keys()):
+            cmds.append(f"set type {tid} charge {params['charges'][tid]}")
+        kspace_cmd = params.get("kspace_style") or "kspace_style pppm 1.0e-5"
+        cmds.append(kspace_cmd)
+        if cmds:
+            lmp.commands_string("\n".join(cmds))
         # Region filter
         if iface_mode:
             _apply_interface_region(lmp, data_file, state, region)
@@ -174,23 +248,36 @@ def _run_lammps(data_file, keep_types, params, iface_mode, region, state):
             _apply_spatial_region(lmp, region)
         elif len(keep_types) < 99:
             keep_str = ' '.join(map(str, keep_types))
-            lmp.command(f"group _keep type {keep_str}")
-            lmp.command("group _del subtract all _keep")
-            lmp.command("delete_atoms group _del")
-            lmp.command("group _del delete"); lmp.command("group _keep delete")
+            all_type_ids = {t for t, _ in state.atom_types} if hasattr(state, 'atom_types') and state.atom_types else set()
+            kept_set = set(keep_types)
+            if kept_set != all_type_ids:
+                # Only run delete_atoms if we're not keeping all types
+                lmp.command(f"group _keep type {keep_str}")
+                lmp.command("group _del subtract all _keep")
+                lmp.command("delete_atoms group _del")
+                lmp.command("group _del delete"); lmp.command("group _keep delete")
+                # image flags already zeroed by _fix_data_file
+        # Run once to count atoms (before SHAKE, matching original script)
+        lmp.command("run 0")
+        natoms = int(lmp.get_thermo("atoms"))
         # SHAKE
         shake_set = set(keep_types) & {3, 4, 6, 7}
         if shake_set:
             shake_str = ' '.join(map(str, sorted(shake_set)))
             lmp.command(f"group _shake_grp type {shake_str}")
-            lmp.command("fix _shake _shake_grp shake 1.0e-4 20 0 b 1 2 a 1")
+            lmp.command("fix _shake _shake_grp shake 1.0e-4 20 0 b 1 a 1")
         lmp.command("thermo 1"); lmp.command("thermo_style custom step pe")
         lmp.command("run 0")
         pe = lmp.get_thermo("pe")
-        natoms = lmp.get_thermo("atoms")
         return pe, int(natoms)
     finally:
         lmp.close()
+        gc.collect()
+        # Clean up temp data file
+        try:
+            os.unlink(fixed_data)
+        except OSError:
+            pass
 
 
 def _apply_interface_region(lmp, data_file, state, region):
@@ -213,6 +300,8 @@ def _apply_interface_region(lmp, data_file, state, region):
     lmp.command("group _keep type 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15")
     lmp.command("group _del subtract all _keep")
     lmp.command("delete_atoms group _del")
+    lmp.command("group _del delete"); lmp.command("group _keep delete")
+    lmp.command("reset_atoms_ids")
 
 
 def _apply_spatial_region(lmp, region):
@@ -239,6 +328,7 @@ def _apply_spatial_region(lmp, region):
     lmp.command("group _del subtract all _keep")
     lmp.command("delete_atoms group _del")
     lmp.command("group _del delete"); lmp.command("group _keep delete")
+    lmp.command("reset_atoms_ids")
 
 
 def _read_region(state):

@@ -1,14 +1,15 @@
 """PPR engine: per-atom VDOS → Participation Ratio."""
 from __future__ import annotations
-import numpy as np
-from analyzers.vdos.engine import _get_velocities, _smooth, _read_region
+import os, sys, numpy as np
+from analyzers.vdos.engine import _get_velocities, _read_region
 
 
 def compute_ppr(state, progress_cb=None):
     """Compute PPR for all groups from loaded trajectory."""
-    u = state.universe
+    # Prefer PPR-specific trajectory, fallback to main sidebar's universe
+    u = state.ppr.get("_u") or state.universe
     if u is None:
-        return {"_error": {"error": "No trajectory loaded", "label": "error"}}
+        return {"_error": {"error": "No trajectory loaded. Load a velocity trajectory in PPR sidebar.", "label": "error"}}
     groups = state.ppr.get("groups", {})
     if not groups:
         return {"_error": {"error": "No groups defined", "label": "error"}}
@@ -20,89 +21,78 @@ def compute_ppr(state, progress_cb=None):
     exclude_frozen = state.ppr.get("exclude_frozen", True)
     region = _read_region(state.ppr)
 
-    dt = u.trajectory.dt
+    dt = state.ppr.get("_timestep") or u.trajectory.dt
     if dt <= 0: dt = 0.001
-    nyquist = 1.0 / (2.0 * dt)
-    eff_freq = min(max_freq, nyquist * 0.99)
 
-    mass_map = {1:47.867, 2:15.999, 3:15.999, 4:1.008, 5:39.098, 6:15.999, 7:1.008}
-
-    # Get velocities
+    # Phase 1: read velocities (I/O, safe in thread)
     vel_data, n_frames = _get_velocities(u, groups, region, progress_cb)
+    if not vel_data:
+        return {"_error": {"error": "No atoms found in selected groups/region", "label": "error"}}
 
-    results = {}
-    for gname, gd in vel_data.items():
+    # Phase 2: FFT in subprocess (isolates MKL from main thread)
+    return _run_ppr_via_subprocess(
+        vel_data, n_frames, dt, window, max_freq,
+        smooth_method, smooth_w, exclude_frozen, progress_cb)
+
+
+def _run_ppr_via_subprocess(vel_data, n_frames, dt, window, max_freq,
+                             smooth_method, smooth_w, exclude_frozen,
+                             progress_cb=None):
+    import subprocess, tempfile, json, shutil
+
+    tmpdir = tempfile.mkdtemp(prefix="md_ppr_")
+    try:
+        # Save velocity arrays
+        group_names = []
+        for gname, gd in vel_data.items():
+            np.save(os.path.join(tmpdir, f"v_{gname}.npy"), gd["v"])
+            np.save(os.path.join(tmpdir, f"m_{gname}.npy"), gd["m"])
+            group_names.append(gname)
+
+        params = {
+            "groups": group_names,
+            "dt": float(dt), "window": str(window),
+            "max_freq": float(max_freq), "smooth_method": str(smooth_method),
+            "smooth_window": float(smooth_w), "exclude_frozen": bool(exclude_frozen),
+        }
+        with open(os.path.join(tmpdir, "params.json"), "w") as f:
+            json.dump(params, f)
+
         if progress_cb:
-            progress_cb(0, 1, f"PPR: {gname}")
-        v = gd["v"]  # (n_frames, n_atoms, 3)
-        masses = gd["m"]
-        n_atoms = v.shape[1]
-        if n_atoms < 2:
-            results[gname] = {"error": f"Too few atoms ({n_atoms})", "label": gname}
-            continue
+            progress_cb(0, 1, "PPR: subprocess")
 
-        # Exclude frozen atoms
-        if exclude_frozen:
-            active = []
-            for j in range(n_atoms):
-                if np.any(np.std(v[:, j, :], axis=0) > 1e-8):
-                    active.append(j)
-            if len(active) < 2:
-                results[gname] = {"error": "All atoms frozen", "label": gname}
-                continue
-            v = v[:, active, :]
-            masses = masses[active] if len(masses) > 0 and len(active) < len(masses) else masses
-            n_atoms = len(active)
+        worker = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "_ppr_worker.py")
+        env = os.environ.copy()
+        for k in ("MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+                  "OMP_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+            env.setdefault(k, "1")
 
-        # Center-of-mass subtraction
-        total_m = np.sum(masses)
-        if total_m > 0:
-            v_com = np.sum(v * masses[np.newaxis, :, np.newaxis], axis=1) / total_m
-            v = v - v_com[:, np.newaxis, :]
+        proc = subprocess.run(
+            [sys.executable, worker, tmpdir],
+            capture_output=True, text=True, timeout=1200, env=env,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr.strip() or proc.stdout.strip() or "Unknown error").split("\n")[-1]
+            raise RuntimeError(f"PPR subprocess failed (code {proc.returncode}): {err}")
 
-        # Wiener-Khinchin: per-atom VACF via FFT
-        n_fft = 2 ** int(np.ceil(np.log2(2 * n_frames - 1)))
-        pdos_all = np.zeros((n_atoms, n_frames // 2 + 1))
-        for d in range(3):
-            vel = v[:, :, d]  # (n_frames, n_atoms)
-            V = np.fft.rfft(vel, n=n_fft, axis=0)
-            P = V.real**2 + V.imag**2
-            corr = np.fft.irfft(P, n=n_fft, axis=0)[:n_frames]
-            norm = np.arange(n_frames, 0, -1).reshape(-1, 1)
-            corr /= norm
-            corr /= 3.0
-            # Mass-weighted VACF → correct for PDOS
-            for j in range(n_atoms):
-                corr[:, j] *= masses[j] if j < len(masses) else 1.0
-            # FFT → PDOS
-            if window == 'hamming':
-                w = np.hamming(n_frames)
-            elif window == 'hanning':
-                w = np.hanning(n_frames)
-            elif window == 'blackman':
-                w = np.blackman(n_frames)
-            else:
-                w = np.ones(n_frames)
-            fft = np.fft.rfft(corr * w[:, np.newaxis], axis=0)
-            pdos_all += np.abs(fft) * dt
+        with open(os.path.join(tmpdir, "results.json"), "r") as f:
+            rmeta = json.load(f)
 
-        # Frequency axis
-        freq_full = np.fft.rfftfreq(n_frames, d=dt)
-        mask = (freq_full > 0) & (freq_full <= eff_freq)
-        f_out = freq_full[mask]
-        g = pdos_all[:, mask]  # (n_atoms, n_freq)
-
-        # PPR = (1/N) * (Σ g_i²)² / Σ g_i⁴
-        sum_sq = np.sum(g**2, axis=0)
-        sum_4 = np.sum(g**4, axis=0)
-        ppr = np.zeros_like(sum_sq)
-        nz = sum_4 > 1e-12
-        ppr[nz] = (1.0 / n_atoms) * (sum_sq[nz]**2) / sum_4[nz]
-
-        s = _smooth(f_out, ppr, smooth_method, smooth_w)
-
-        results[gname] = {"freq": f_out, "ppr_raw": ppr, "ppr_smooth": s,
-                           "n_atoms": n_atoms, "label": gname, "error": None}
-
-    results["_info"] = f"Nyquist={nyquist:.1f} THz, frames={n_frames}"
-    return results
+        results = {}
+        for gname in group_names:
+            freq = np.load(os.path.join(tmpdir, f"freq_{gname}.npy"))
+            raw = np.load(os.path.join(tmpdir, f"ppr_raw_{gname}.npy"))
+            smooth = np.load(os.path.join(tmpdir, f"ppr_smooth_{gname}.npy"))
+            results[gname] = {
+                "freq": freq, "ppr_raw": raw, "ppr_smooth": smooth,
+                "n_atoms": rmeta[gname].get("n_atoms", 0),
+                "label": gname, "error": None,
+            }
+        results["_info"] = rmeta.get("_info", f"frames={n_frames}")
+        return results
+    finally:
+        try:
+            shutil.rmtree(tmpdir)
+        except Exception:
+            pass
